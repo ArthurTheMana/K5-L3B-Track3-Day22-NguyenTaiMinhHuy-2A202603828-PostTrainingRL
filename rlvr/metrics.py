@@ -1,5 +1,10 @@
 """Pass-at-k and paired, family-stratified intervals."""
 
+import math
+import random
+from collections import defaultdict
+from collections.abc import Sequence
+
 
 def pass_at_k(n: int, c: int, k: int) -> float:
     """Trả ước lượng pass@k, xem slide 89–90.
@@ -13,7 +18,13 @@ def pass_at_k(n: int, c: int, k: int) -> float:
     # 1. Kiểm tra miền -> ValueError.
     # 2. Nếu n - c < k: return 1.0
     # 3. return 1 - C(n - c, k) / C(n, k)      (math.comb)
-    raise NotImplementedError("TODO CP4: pass_at_k")
+    if any(type(value) is not int for value in (n, c, k)):
+        raise ValueError("n, c, k must be integers")
+    if not (1 <= k <= n and 0 <= c <= n):
+        raise ValueError("Invalid n, c or k")
+    if n - c < k:
+        return 1.0
+    return 1.0 - math.comb(n - c, k) / math.comb(n, k)
 
 
 def paired_bootstrap(a: dict[str, float], b: dict[str, float], families: dict[str, str],
@@ -41,7 +52,40 @@ def paired_bootstrap(a: dict[str, float], b: dict[str, float], families: dict[st
     #    (có hoàn lại); trung bình mọi delta đã rút -> một giá trị của vòng.
     # 5. Sắp các giá trị vòng; lo, hi = phần tử thứ ceil(p * iters) - 1, p = 0.025 và 0.975.
     # 6. return (trung bình delta gốc, lo, hi)
-    raise NotImplementedError("TODO CP4: paired_bootstrap")
+    if not all(isinstance(value, dict) for value in (a, b, families)):
+        raise ValueError("Expected dictionaries")
+    if not a or a.keys() != b.keys() or a.keys() != families.keys():
+        raise ValueError("Expected matching nonempty ID sets")
+    if type(iters) is not int or iters <= 0 or type(seed) is not int:
+        raise ValueError("Invalid iterations or seed")
+    groups = defaultdict(list)
+    for key in a:
+        if not isinstance(key, str) or not key:
+            raise ValueError("Invalid ID")
+        if not isinstance(families[key], str) or not families[key]:
+            raise ValueError("Invalid family")
+        for value in (a[key], b[key]):
+            if type(value) not in (int, float):
+                raise ValueError("Expected finite numeric scores")
+            try:
+                finite = math.isfinite(value)
+            except OverflowError:
+                finite = False
+            if not finite:
+                raise ValueError("Expected finite numeric scores")
+    for key in sorted(a):
+        groups[families[key]].append(a[key] - b[key])
+    ordered = [groups[family] for family in sorted(groups)]
+    estimate = sum(sum(group) for group in ordered) / len(a)
+    rng = random.Random(seed)
+    draws = []
+    for _ in range(iters):
+        total = sum(group[rng.randrange(len(group))]
+                    for group in ordered for _ in range(len(group)))
+        draws.append(total / len(a))
+    draws.sort()
+    return (estimate, draws[math.ceil(0.025 * iters) - 1],
+            draws[math.ceil(0.975 * iters) - 1])
 
 
 def summarize(rows: list[dict], k_list=(1, 4)) -> dict:
@@ -68,4 +112,69 @@ def summarize(rows: list[dict], k_list=(1, 4)) -> dict:
     #                   trung bình pass_at_k(n, c, k) trên các id
     #        greedy_accuracy: trung bình correct trên các dòng greedy
     #        format_rate, truncation_rate, mean_length: trung bình trên mọi dòng
-    raise NotImplementedError("TODO CP4: summarize")
+    if not isinstance(rows, list):
+        raise ValueError("Expected a list of rows")
+    if not rows:
+        return {}
+    if not isinstance(k_list, Sequence) or isinstance(k_list, (str, bytes)):
+        raise ValueError("Expected a sequence of k values")
+    if (not k_list or any(type(k) is not int or k <= 0 for k in k_list)
+            or len(set(k_list)) != len(k_list)):
+        raise ValueError("Invalid k values")
+
+    checkpoints = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid row")
+        for key in ("checkpoint", "family", "id"):
+            if not isinstance(row.get(key), str) or not row[key]:
+                raise ValueError(f"Invalid {key}")
+        for key in ("sample_idx", "length"):
+            if type(row.get(key)) is not int or row[key] < 0:
+                raise ValueError(f"Invalid {key}")
+        for key in ("greedy", "formatted", "truncated"):
+            if type(row.get(key)) is not bool:
+                raise ValueError(f"Invalid {key}")
+        if type(row.get("correct")) is not int or row["correct"] not in (0, 1):
+            raise ValueError("Invalid correct value")
+        checkpoints[row["checkpoint"]][row["id"]].append(row)
+
+    def aggregate(groups):
+        sampled_scores = {k: [] for k in k_list}
+        greedy_scores = []
+        all_rows = []
+        for key in sorted(groups):
+            group = groups[key]
+            sampled = [r for r in group if not r["greedy"]]
+            greedy = [r for r in group if r["greedy"]]
+            if len({r["family"] for r in group}) != 1:
+                raise ValueError("Inconsistent family")
+            if len({r["sample_idx"] for r in group}) != len(group):
+                raise ValueError("Duplicate sample_idx")
+            if len(greedy) != 1 or not sampled or max(k_list) > len(sampled):
+                raise ValueError("Invalid greedy or sampled coverage")
+            correct = sum(r["correct"] for r in sampled)
+            for k in k_list:
+                sampled_scores[k].append(pass_at_k(len(sampled), correct, k))
+            greedy_scores.append(greedy[0]["correct"])
+            all_rows.extend(group)
+        result = {f"pass_at_{k}": sum(values) / len(values)
+                  for k, values in sampled_scores.items()}
+        result["greedy_accuracy"] = sum(greedy_scores) / len(greedy_scores)
+        for output, field in (("format_rate", "formatted"),
+                              ("truncation_rate", "truncated"),
+                              ("mean_length", "length")):
+            result[output] = sum(r[field] for r in all_rows) / len(all_rows)
+        return result
+
+    result = {}
+    for checkpoint in sorted(checkpoints):
+        groups = checkpoints[checkpoint]
+        summary = aggregate(groups)
+        by_family = defaultdict(dict)
+        for key, group in groups.items():
+            by_family[group[0]["family"]][key] = group
+        summary["by_family"] = {family: aggregate(by_family[family])
+                                for family in sorted(by_family)}
+        result[checkpoint] = summary
+    return result
